@@ -1,0 +1,118 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate app source and icon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s App.swift
+          test -s icon.png
+          python3 - <<'PY'
+          import struct
+          with open("icon.png", "rb") as f:
+              header = f.read(24)
+          if header[:8] != b"\x89PNG\r\n\x1a\n":
+              raise SystemExit("icon.png is not a valid PNG")
+          width, height = struct.unpack(">II", header[16:24])
+          if (width, height) != (1024, 1024):
+              raise SystemExit(f"App Store icon must be 1024x1024; got {width}x{height}")
+          PY
+
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="Payload/ArenaPocket.app"
+          ASSET="BuildAssets.xcassets"
+          ICONSET="$ASSET/AppIcon.appiconset"
+          rm -rf Payload "$ASSET" ArenaPocket.ipa
+          mkdir -p "$APP" "$ICONSET"
+          cp icon.png "$ICONSET/AppIcon.png"
+          cat > "$ICONSET/Contents.json" <<'JSON'
+          {
+            "images": [
+              {
+                "filename": "AppIcon.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": { "author": "xcode", "version": 1 }
+          }
+          JSON
+
+          xcrun --sdk iphoneos swiftc \
+            -target arm64-apple-ios17.0 \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -parse-as-library \
+            -O \
+            App.swift \
+            -o "$APP/ArenaPocket" 2>&1 | tee swift-build.log
+
+          xcrun actool "$ASSET" \
+            --compile "$APP" \
+            --platform iphoneos \
+            --target-device iphone \
+            --minimum-deployment-target 17.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$RUNNER_TEMP/actool-info.plist"
+
+          cat > "$APP/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>ArenaPocket</string>
+            <key>CFBundleIdentifier</key><string>com.hizenberg.arenapocket</string>
+            <key>CFBundleName</key><string>ArenaPocket</string>
+            <key>CFBundleDisplayName</key><string>ArenaPocket</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>MinimumOSVersion</key><string>17.0</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>UIDeviceFamily</key><array><integer>1</integer></array>
+            <key>NSCameraUsageDescription</key><string>Камера используется только при прикреплении фото на сайте.</string>
+            <key>NSPhotoLibraryUsageDescription</key><string>Выбор фотографий для прикрепления к сообщению.</string>
+            <key>CFBundleDevelopmentRegion</key><string>ru</string>
+            <key>CFBundleLocalizations</key><array><string>ru</string><string>en</string><string>es</string><string>fr</string><string>de</string><string>it</string><string>pt</string><string>zh-Hans</string><string>ja</string><string>ar</string></array>
+            <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          /usr/libexec/PlistBuddy -c "Merge $RUNNER_TEMP/actool-info.plist" "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
+          test -x "$APP/ArenaPocket"
+          test -s "$APP/Assets.car"
+          # внутри IPA обязательно должна быть папка Payload/ArenaPocket.app
+          /usr/bin/zip -qry ArenaPocket.ipa Payload
+          unzip -l ArenaPocket.ipa | grep -q "Payload/ArenaPocket.app/Info.plist"
+          test -s ArenaPocket.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ArenaPocket-unsigned-IPA
+          path: ArenaPocket.ipa
+          if-no-files-found: error
+
+      - name: Show compiler errors separately
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f swift-build.log ]; then
+            echo "=== Swift errors (not deprecation warnings) ==="
+            grep -n -B 4 -A 8 -E '(^|[[:space:]])(fatal )?error:' swift-build.log || true
+          fi
+
+      - name: Save compiler log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArenaPocket-build-diagnostics
+          path: swift-build.log
+          if-no-files-found: ignore
+          retention-days: 7
