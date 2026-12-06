@@ -64,7 +64,12 @@ private struct ArenaWebView: UIViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
-        web.allowsBackForwardNavigationGestures = true
+        web.allowsBackForwardNavigationGestures = false
+        let menuSwipe = UIScreenEdgePanGestureRecognizer(target: context.coordinator,
+                                                        action: #selector(Coordinator.openChatsFromEdge(_:)))
+        menuSwipe.edges = .left
+        menuSwipe.cancelsTouchesInView = true
+        web.addGestureRecognizer(menuSwipe)
         web.isOpaque = false
         web.backgroundColor = .systemBackground
         web.load(URLRequest(url: URL(string: "https://arena.ai/agent")!))
@@ -81,6 +86,37 @@ private struct ArenaWebView: UIViewRepresentable {
         var parent: ArenaWebView
         private var downloadFiles: [ObjectIdentifier: URL] = [:]
         init(parent: ArenaWebView) { self.parent = parent }
+        @objc func openChatsFromEdge(_ gesture: UIScreenEdgePanGestureRecognizer) {
+            guard gesture.state == .ended, let web = gesture.view as? WKWebView,
+                  gesture.translation(in: web).x > 35,
+                  let host = web.url?.host?.lowercased(),
+                  host == "arena.ai" || host == "www.arena.ai" else { return }
+            // Only activate a visible, semantically identified sidebar control.
+            // Never inspect messages or touch login / security-check controls.
+            let script = """
+            (() => {
+              const visible = e => !!(e && e.getClientRects().length &&
+                getComputedStyle(e).visibility !== 'hidden');
+              const names = /^(open (sidebar|menu|navigation|chat history)|toggle (sidebar|menu|navigation)|sidebar|open chats|открыть (меню|боковую панель|историю чатов)|меню)$/i;
+              const buttons = [...document.querySelectorAll('button,[role="button"]')];
+              let target = buttons.find(e => visible(e) && names.test(
+                (e.getAttribute('aria-label') || e.getAttribute('title') || '').trim()));
+              if (!target) {
+                const icon = [...document.querySelectorAll(
+                  'button svg.lucide-panel-left, button svg.lucide-panel-left-open, button svg.lucide-menu, button svg.lucide-sidebar'
+                )].find(visible);
+                target = icon && icon.closest('button');
+              }
+              if (!target || target.disabled) return false;
+              // Do not toggle an explicitly expanded menu closed.
+              if (target.getAttribute('aria-expanded') === 'true') return true;
+              target.click();
+              return true;
+            })()
+            """
+            web.evaluateJavaScript(script, completionHandler: nil)
+        }
+
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             parent.loading = true; parent.error = nil
         }
